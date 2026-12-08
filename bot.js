@@ -1,4 +1,5 @@
-// battle.training Armor Season 3 (s3.0.1) controller — combined-arms, focus fire, halt-to-fire.
+// battle.training Armor Season 3 (s3.0.1) controller v4 — cheap Dial fields (hello budget), centre concentration,
+// sticky missile standoff, defensive hello (a ladder-interrupted hello must not freeze the bot).
 // Pure logic over the observation. Positions Q16.16 tiles, angles 4096/turn, all orders integers.
 const FP = 65536, FULL = 4096;
 const DRAFT = ["mbt", "mbt", "mbt"];
@@ -7,6 +8,7 @@ let R, M, SIDE, W, H, PASS, TILECOST, HEIGHT, GROUND, SPAWN, ESPAWN, OBJS, FIELD
 let memory = new Map();      // enemy id -> {x,y,vx,vy,kind,hpFrac,last,heading}
 let unitState = new Map();   // own id -> {blockedUntil, mineCd, smokeCd, slot}
 let lastSeenTick = -9999;
+let stickyTarget = null; // missile lock target id (switching resets the 50-tick lock)
 
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 const dist = (ax, ay, bx, by) => Math.hypot(bx - ax, by - ay);
@@ -30,39 +32,37 @@ function corridorClear(ax, ay, bx, by, shoulder) {
   }
   return true;
 }
-// Dijkstra distance field (in tiles) from a goal point over passable tiles; terrain speed = cost.
+// Distance field via Dial's algorithm (integer costs, bucket queue): ~10x cheaper than a
+// binary-heap Dijkstra in QuickJS. v3 hello() took 85-111 ms on city/bridge maps, over the
+// ladder hello budget; the interrupted hello left FIELDS undefined and the bot frozen all game.
 function makeField(gx, gy) {
-  const field = new Float32Array(W * H).fill(Infinity);
+  const field = new Int32Array(W * H).fill(1000000000);
   let sx = clamp(Math.floor(gx / FP), 0, W - 1), sy = clamp(Math.floor(gy / FP), 0, H - 1);
-  if (!tilePass(sx, sy)) { // nudge to nearest passable tile (objective centres can sit on a monument)
+  if (!tilePass(sx, sy)) {
     let found = false;
     for (let r = 1; r < 8 && !found; r++)
       for (let dy = -r; dy <= r && !found; dy++) for (let dx = -r; dx <= r; dx++)
         if (tilePass(sx + dx, sy + dy)) { sx += dx; sy += dy; found = true; break; }
   }
-  const heap = new Int32Array(W * H); let hn = 0;
-  field[sy * W + sx] = 0; heap[hn++] = sy * W + sx;
-  const DIRS = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, 1.4142], [1, -1, 1.4142], [-1, 1, 1.4142], [-1, -1, 1.4142]];
-  while (hn > 0) {
-    const cur = heap[0]; heap[0] = heap[--hn];
-    let i = 0;
-    for (;;) { const l = 2 * i + 1, r = l + 1; let m = i;
-      if (l < hn && field[heap[l]] < field[heap[m]]) m = l;
-      if (r < hn && field[heap[r]] < field[heap[m]]) m = r;
-      if (m === i) break; const t = heap[m]; heap[m] = heap[i]; heap[i] = t; i = m; }
-    const cx = cur % W, cy = (cur / W) | 0, cd = field[cur];
-    for (let k = 0; k < 8; k++) {
-      const dx = DIRS[k][0], dy = DIRS[k][1], nx = cx + dx, ny = cy + dy;
+  const B = 128, buckets = [];
+  for (let i = 0; i < B; i++) buckets.push([]);
+  let cur = 0, remaining = 1;
+  field[sy * W + sx] = 0; buckets[0].push(sy * W + sx);
+  while (remaining > 0) {
+    const b = buckets[cur % B];
+    if (!b.length) { cur++; continue; }
+    const c = b.pop(); remaining--;
+    if (field[c] < cur) continue;
+    const cx = c % W, cy = (c / W) | 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      const nx = cx + dx, ny = cy + dy;
       if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
       const ni = ny * W + nx;
       if (!PASS[ni]) continue;
-      if (dx && dy && (!PASS[cy * W + nx] || !PASS[ny * W + cx])) continue; // no corner cutting
-      const nd = cd + DIRS[k][2] * TILECOST[ni];
-      if (nd < field[ni] - 1e-6) {
-        field[ni] = nd;
-        let j = hn++; heap[j] = ni;
-        while (j > 0) { const p = (j - 1) >> 1; if (field[heap[p]] <= field[heap[j]]) break; const t = heap[p]; heap[p] = heap[j]; heap[j] = t; j = p; }
-      }
+      if (dx && dy && (!PASS[cy * W + nx] || !PASS[ny * W + cx])) continue;
+      const nd = cur + (((dx && dy ? 6 : 4) * TILECOST[ni]) >> 2);
+      if (nd < field[ni]) { field[ni] = nd; buckets[nd % B].push(ni); remaining++; }
     }
   }
   return field;
@@ -73,7 +73,7 @@ function waypoint(u, gx, gy, field) {
   if (corridorClear(u.x, u.y, gx, gy, FP * 0.42)) return [gx, gy];
   if (field) {
     let cx = clamp(Math.floor(u.x / FP), 0, W - 1), cy = clamp(Math.floor(u.y / FP), 0, H - 1);
-    if (!isFinite(field[cy * W + cx])) { /* fall through to fan steering */ }
+    if (field[cy * W + cx] >= 1000000000) { /* fall through to fan steering */ }
     else {
       const pts = [];
       for (let step = 0; step < 10; step++) {
@@ -169,22 +169,23 @@ globalThis.controller = {
   hello(h) {
     R = h.rules; M = h.map; SIDE = h.side; W = M.width; H = M.height;
     HEIGHT = M.heights; GROUND = M.ground || null;
-    PASS = new Uint8Array(W * H); TILECOST = new Float32Array(W * H);
+    // essentials first, fields last: if the ladder interrupts hello(), tick() must still work
+    SPAWN = [M.spawns[SIDE][0] * FP + FP / 2, M.spawns[SIDE][1] * FP + FP / 2];
+    ESPAWN = [M.spawns[1 - SIDE][0] * FP + FP / 2, M.spawns[1 - SIDE][1] * FP + FP / 2];
+    OBJS = h.objectives || []; FIELDS = []; SPAWN_FIELD = null;
+    memory = new Map(); unitState = new Map(); lastSeenTick = -9999; stickyTarget = null;
+    PASS = new Uint8Array(W * H); TILECOST = new Uint8Array(W * H);
     for (let i = 0; i < W * H; i++) PASS[i] = (R.terrainSpeed[M.terrain[i]] ?? 0) > 0 ? 1 : 0;
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
       const i = y * W + x, sp = (R.terrainSpeed[M.terrain[i]] ?? 0) / FP;
-      // clearance penalty: prefer tiles not hugging impassable terrain (buildings/ruins/water)
       const hug = !tilePass(x + 1, y) || !tilePass(x - 1, y) || !tilePass(x, y + 1) || !tilePass(x, y - 1);
-      TILECOST[i] = 1 / Math.max(0.25, sp) + (hug ? 0.45 : 0);
+      TILECOST[i] = Math.max(2, Math.round(4 / Math.max(0.25, sp))) + (hug ? 2 : 0);
     }
-    SPAWN = [M.spawns[SIDE][0] * FP + FP / 2, M.spawns[SIDE][1] * FP + FP / 2];
-    ESPAWN = [M.spawns[1 - SIDE][0] * FP + FP / 2, M.spawns[1 - SIDE][1] * FP + FP / 2];
-    OBJS = h.objectives || [];
-    FIELDS = OBJS.map(o => makeField(o.x, o.y));
+    for (const o of OBJS) FIELDS.push(makeField(o.x, o.y));
     SPAWN_FIELD = makeField(SPAWN[0], SPAWN[1]);
-    memory = new Map(); unitState = new Map(); lastSeenTick = -9999;
   },
   tick(o) {
+    if (!R || !PASS) return { units: [] };
     const tick = o.tick, allies = o.units.filter(u => u.alive);
     const ground = allies.filter(u => !R.units[u.kind].air);
     // --- contact memory + velocity ---
@@ -235,9 +236,14 @@ globalThis.controller = {
       if (flankUnit && u.id === flankUnit.id && nearFlank >= 0) {
         const nf = objs[nearFlank];
         const flankHeldByUs = nf.owner === SIDE && nf.state === "held";
-        // flank holder joins the centre fight if it is contested/lost and centre outweighs flank, or late & desperate
-        const joinCentre = tick >= centreOpens && centre && !weHoldCentre && (enemyNearCentre || desperate) && centre.weight >= nf.weight * 2;
-        idx = joinCentre ? centreIdx : nearFlank;
+        // v4: concentrate on centre first. v3 split 2v3 at centre in mirror matches and lost
+        // the centre fight before the flank unit arrived. Take the flank only once centre is
+        // held and uncontested, the enemy ground force is broken, or we are safely ahead.
+        const enemyGround = contacts.filter(c => !R.units[c.kind].air).length;
+        const centreSecure = weHoldCentre && !enemyNearCentre && tick > centreOpens + 300;
+        const takeFlank = centreSecure || safeLead || (tick > 900 && enemyGround === 0 && weHoldCentre) ||
+          (u.kind === "apc" && centreSecure);
+        idx = takeFlank ? nearFlank : centreIdx;
         if (flankHeldByUs && tick > centreOpens + 600 && weHoldCentre && !contacts.length && farFlank >= 0 && nf.weight <= 1) idx = farFlank;
       }
       if (idx < 0) idx = nearFlank;
@@ -281,9 +287,13 @@ globalThis.controller = {
       // ---------- desired position ----------
       let goal = null, field = null, reverse = false, faceAngle = null, speedFrac = 1, arrive = true, holdPosition = false;
       const myObjIdx = assign.get(u.id);
-      const retreatHp = desperate ? 0.12 : 0.30;
+      const retreatHp = desperate ? 0.10 : 0.22;
       const mustRetreat = hpFrac < retreatHp && nearest && nearestD < FP * 26 && !safeLead;
-      const ammoOut = u.ammo === 0 && (u.kind === "mbt" || u.kind === "artillery" || u.kind === "missile");
+      // v3: resupply before the gun is dry — an empty MBT that can see an enemy used to stay
+      // in place forever (ammoOut required no contact at all). Retreat when empty unless the
+      // enemy is close enough that turning away is worse, or when nearly dry with no contact.
+      const ammoOut = (u.kind === "mbt" || u.kind === "artillery" || u.kind === "missile") &&
+        ((u.ammo === 0 && (!nearest || nearestD > FP * 18)) || (u.ammo > 0 && u.ammo <= 2 && !nearest));
       if (u.kind === "drone") {
         // spotter: hover toward enemy side of centre / last contact, stay out of AA range
         let ax = centre ? centre.x : ESPAWN[0], ay = centre ? centre.y : ESPAWN[1];
@@ -293,9 +303,9 @@ globalThis.controller = {
         const ang = angleTo(ax, ay, u.x, u.y) / FULL * 2 * Math.PI;
         const orbit = tick / 240 + u.id;
         goal = [Math.round(ax + Math.cos(ang + Math.sin(orbit) * 0.5) * want), Math.round(ay + Math.sin(ang + Math.sin(orbit) * 0.5) * want)];
-        if (nearest && nearestD < FP * 17 && R.units[nearest.kind].gun.antiAir) goal = [u.x * 2 - nearest.x, u.y * 2 - nearest.y];
+        if (nearest && nearestD < FP * 21 && R.units[nearest.kind].gun && R.units[nearest.kind].gun.antiAir) goal = [u.x * 2 - nearest.x, u.y * 2 - nearest.y];
         arrive = false;
-      } else if (mustRetreat || (ammoOut && !nearest)) {
+      } else if (mustRetreat || ammoOut) {
         goal = SPAWN; field = SPAWN_FIELD; speedFrac = 1;
         if (nearest && nearestD < FP * 14) { reverse = true; faceAngle = angleTo(u.x, u.y, nearest.x, nearest.y); goal = [u.x - Math.cos(faceAngle / FULL * 2 * Math.PI) * FP * 8, u.y - Math.sin(faceAngle / FULL * 2 * Math.PI) * FP * 8]; field = null; }
       } else if (u.kind === "artillery" || u.kind === "missile") {
@@ -305,17 +315,24 @@ globalThis.controller = {
         const ang = angleTo(anchor.x, anchor.y, SPAWN[0], SPAWN[1]) / FULL * 2 * Math.PI;
         goal = [Math.round(anchor.x + Math.cos(ang) * backDist), Math.round(anchor.y + Math.sin(ang) * backDist)];
         if (!pointPass(goal[0], goal[1])) goal = SPAWN;
-        field = centreIdx >= 0 ? FIELDS[centreIdx] : SPAWN_FIELD;
-        if (nearest && nearestD < FP * (u.kind === "artillery" ? 17 : 13)) {
+        field = centreIdx >= 0 ? (FIELDS[centreIdx] || null) : SPAWN_FIELD;
+        if (nearest && nearestD < FP * (u.kind === "artillery" ? 17 : 21)) {
           goal = [u.x * 2 - nearest.x, u.y * 2 - nearest.y]; field = null; reverse = nearestD < FP * 10;
           faceAngle = angleTo(u.x, u.y, nearest.x, nearest.y);
-        } else if (primary && u.kind === "missile" && dist(u.x, u.y, primary.x, primary.y) > gun.maxRange * 0.92) {
-          goal = [primary.x, primary.y]; field = null;
+        } else if (primary && u.kind === "missile") {
+          // standoff band 30-38 tiles: inside missile range (40), outside MBT range (30)
+          const pd = dist(u.x, u.y, primary.x, primary.y);
+          if (pd > FP * 38) { goal = [primary.x, primary.y]; field = null; arrive = false; }
+          else if (pd < FP * 29) {
+            const ang = angleTo(primary.x, primary.y, u.x, u.y) / FULL * 2 * Math.PI;
+            goal = [Math.round(primary.x + Math.cos(ang) * FP * 34), Math.round(primary.y + Math.sin(ang) * FP * 34)];
+            field = null; reverse = pd < FP * 16; faceAngle = angleTo(u.x, u.y, primary.x, primary.y);
+          } else { goal = [u.x, u.y]; field = null; holdPosition = true; faceAngle = angleTo(u.x, u.y, primary.x, primary.y); }
         }
       } else {
         // frontline / capture unit
         const idx = myObjIdx >= 0 ? myObjIdx : centreIdx;
-        if (idx >= 0 && objs[idx]) { goal = slotFor(u, idx); field = FIELDS[idx]; }
+        if (idx >= 0 && objs[idx]) { goal = slotFor(u, idx); field = FIELDS[idx] || null; }
         else { goal = [W * FP / 2, H * FP / 2]; }
         // combat positioning around the focus target, without abandoning a contested objective we must contest
         const ob = idx >= 0 ? objs[idx] : null;
@@ -380,7 +397,10 @@ globalThis.controller = {
       };
       const target = (gun.mode === "direct" || gun.mode === "indirect") ? pickTarget() : null;
       if (u.kind === "missile") {
-        const mt = primary && !R.units[primary.kind].air ? primary : contacts.find(c => !R.units[c.kind].air) || primary;
+        // sticky target: switching targets resets the 50-tick lock, so keep the locked one
+        let mt = contacts.find(c => c.id === stickyTarget && !R.units[c.kind].air) || null;
+        if (!mt || (primary && primary.hpFrac <= FP / 5 && primary.id !== mt.id)) mt = primary && !R.units[primary.kind].air ? primary : contacts.find(c => !R.units[c.kind].air) || primary;
+        if (mt) stickyTarget = mt.id;
         if (mt) {
           order.target = mt.id;
           order.aimAt = [mt.x, mt.y];
